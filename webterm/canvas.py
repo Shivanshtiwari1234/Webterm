@@ -94,6 +94,13 @@ class CanvasRasterizer:
         self.font = "10px sans-serif"
         self.text_align = "start"
         self.text_baseline = "alphabetic"
+        self.line_width = 1.0
+        self.line_cap = "butt"
+        self.line_join = "miter"
+        self.miter_limit = 10.0
+        self.global_alpha = 1.0
+        self.global_composite_operation = "source-over"
+        self._state_stack: list[dict[str, object]] = []
         self._path: list[list[tuple[float, float]]] = []
         self._text: dict[tuple[int, int], tuple[str, Color]] = {}
         self._allocate()
@@ -123,6 +130,13 @@ class CanvasRasterizer:
         self.font = "10px sans-serif"
         self.text_align = "start"
         self.text_baseline = "alphabetic"
+        self.line_width = 1.0
+        self.line_cap = "butt"
+        self.line_join = "miter"
+        self.miter_limit = 10.0
+        self.global_alpha = 1.0
+        self.global_composite_operation = "source-over"
+        self._state_stack.clear()
         self._path.clear()
 
     def _point(self, x: float, y: float) -> tuple[int, int]:
@@ -131,9 +145,19 @@ class CanvasRasterizer:
             round(y * self._pixel_height / self.height),
         )
 
-    def _paint(self, x: int, y: int, color: Color) -> None:
+    def _paint(self, x: int, y: int, color: Color, *, clear: bool = False) -> None:
         if 0 <= x < self._pixel_width and 0 <= y < self._pixel_height:
-            self._pixels[y][x] = self._composite(color, self._pixels[y][x])
+            if clear or (
+                color is None and self.global_composite_operation == "copy"
+            ):
+                self._pixels[y][x] = None
+            elif color is not None:
+                background = (
+                    None
+                    if self.global_composite_operation == "copy"
+                    else self._pixels[y][x]
+                )
+                self._pixels[y][x] = self._composite(color, background)
 
     @staticmethod
     def _composite(color: Color, background: Color) -> Color:
@@ -146,9 +170,70 @@ class CanvasRasterizer:
             for index in range(3)
         )  # type: ignore[return-value]
 
+    def _drawing_color(self, style: str) -> Color:
+        color = parse_color(style)
+        if color is None:
+            return None
+        alpha = color[3] if len(color) == 4 else 255
+        alpha = round(alpha * self.global_alpha)
+        if alpha <= 0:
+            return None
+        if alpha < 255:
+            return (*color[:3], alpha)
+        return color[:3]
+
+    def set_state(self, name: str, value: object) -> None:
+        if name in {"fill_style", "stroke_style", "font", "text_align", "text_baseline"}:
+            setattr(self, name, str(value))
+        elif name in {"line_width", "miter_limit", "global_alpha"}:
+            try:
+                number = float(value)
+            except (TypeError, ValueError, OverflowError):
+                return
+            if not math.isfinite(number):
+                return
+            if name == "global_alpha":
+                if 0 <= number <= 1:
+                    self.global_alpha = number
+            elif number > 0:
+                setattr(self, name, number)
+        elif (
+            name == "line_cap"
+            and isinstance(value, str)
+            and value in {"butt", "round", "square"}
+        ):
+            self.line_cap = str(value)
+        elif (
+            name == "line_join"
+            and isinstance(value, str)
+            and value in {"round", "bevel", "miter"}
+        ):
+            self.line_join = str(value)
+        elif (
+            name == "global_composite_operation"
+            and isinstance(value, str)
+            and value in {"source-over", "copy"}
+        ):
+            self.global_composite_operation = str(value)
+
+    def save(self) -> None:
+        self._state_stack.append({
+            name: getattr(self, name)
+            for name in (
+                "fill_style", "stroke_style", "font", "text_align",
+                "text_baseline", "line_width", "line_cap", "line_join",
+                "miter_limit", "global_alpha", "global_composite_operation",
+            )
+        })
+
+    def restore(self) -> None:
+        if self._state_stack:
+            for name, value in self._state_stack.pop().items():
+                setattr(self, name, value)
+
     def _rectangle(
         self, x: float, y: float, width: float, height: float,
-        color: Color, *, fill: bool,
+        color: Color, *, fill: bool, clear: bool = False,
     ) -> None:
         start_x, start_y = self._point(x, y)
         end_x, end_y = self._point(x + width, y + height)
@@ -160,7 +245,7 @@ class CanvasRasterizer:
             top, bottom = max(0, top), min(self._pixel_height, bottom)
             for row in range(top, bottom):
                 for column in range(left, right):
-                    self._paint(column, row, color)
+                    self._paint(column, row, color, clear=clear)
             return
 
         self._line_pixels(start_x, start_y, end_x, start_y, color)
@@ -169,14 +254,14 @@ class CanvasRasterizer:
         self._line_pixels(start_x, end_y, start_x, start_y, color)
 
     def fill_rect(self, x: float, y: float, width: float, height: float) -> None:
-        self._rectangle(x, y, width, height, parse_color(self.fill_style), fill=True)
+        self._rectangle(x, y, width, height, self._drawing_color(self.fill_style), fill=True)
 
     def clear_rect(self, x: float, y: float, width: float, height: float) -> None:
-        self._rectangle(x, y, width, height, None, fill=True)
+        self._rectangle(x, y, width, height, None, fill=True, clear=True)
 
     def stroke_rect(self, x: float, y: float, width: float, height: float) -> None:
         self._rectangle(
-            x, y, width, height, parse_color(self.stroke_style), fill=False
+            x, y, width, height, self._drawing_color(self.stroke_style), fill=False
         )
 
     def begin_path(self) -> None:
@@ -197,11 +282,75 @@ class CanvasRasterizer:
             if subpath[-1] != subpath[0]:
                 subpath.append(subpath[0])
 
+    def rect(self, x: float, y: float, width: float, height: float) -> None:
+        self._path.append([
+            (x, y), (x + width, y), (x + width, y + height),
+            (x, y + height), (x, y),
+        ])
+
+    def _append_curve(self, points: list[tuple[float, float]]) -> None:
+        if self._path:
+            self._path[-1].extend(points)
+        else:
+            self._path.append(points)
+
+    def quadratic_curve_to(
+        self, control_x: float, control_y: float, x: float, y: float,
+    ) -> None:
+        if not self._path:
+            self.move_to(0, 0)
+        start_x, start_y = self._path[-1][-1]
+        distance = math.hypot(x - start_x, y - start_y)
+        segments = max(8, min(128, math.ceil(distance / 2)))
+        points = []
+        for index in range(1, segments + 1):
+            t = index / segments
+            inverse = 1 - t
+            points.append((
+                inverse * inverse * start_x
+                + 2 * inverse * t * control_x + t * t * x,
+                inverse * inverse * start_y
+                + 2 * inverse * t * control_y + t * t * y,
+            ))
+        self._append_curve(points)
+
+    def bezier_curve_to(
+        self, control1_x: float, control1_y: float,
+        control2_x: float, control2_y: float, x: float, y: float,
+    ) -> None:
+        if not self._path:
+            self.move_to(0, 0)
+        start_x, start_y = self._path[-1][-1]
+        distance = math.hypot(x - start_x, y - start_y)
+        segments = max(8, min(128, math.ceil(distance / 2)))
+        points = []
+        for index in range(1, segments + 1):
+            t = index / segments
+            inverse = 1 - t
+            points.append((
+                inverse ** 3 * start_x
+                + 3 * inverse ** 2 * t * control1_x
+                + 3 * inverse * t ** 2 * control2_x + t ** 3 * x,
+                inverse ** 3 * start_y
+                + 3 * inverse ** 2 * t * control1_y
+                + 3 * inverse * t ** 2 * control2_y + t ** 3 * y,
+            ))
+        self._append_curve(points)
+
     def arc(
         self, x: float, y: float, radius: float, start_angle: float,
         end_angle: float, counterclockwise: bool = False,
     ) -> None:
-        radius = abs(radius)
+        self.ellipse(
+            x, y, radius, radius, 0, start_angle, end_angle, counterclockwise
+        )
+
+    def ellipse(
+        self, x: float, y: float, radius_x: float, radius_y: float,
+        rotation: float, start_angle: float, end_angle: float,
+        counterclockwise: bool = False,
+    ) -> None:
+        radius_x, radius_y = abs(radius_x), abs(radius_y)
         sweep = end_angle - start_angle
         if abs(sweep) >= 2 * math.pi:
             sweep = -2 * math.pi if counterclockwise else 2 * math.pi
@@ -209,16 +358,20 @@ class CanvasRasterizer:
             sweep -= 2 * math.pi
         elif not counterclockwise and sweep < 0:
             sweep += 2 * math.pi
+        radius = max(radius_x, radius_y)
         segments = max(8, min(256, math.ceil(abs(sweep) * radius / 2)))
+        cos_rotation, sin_rotation = math.cos(rotation), math.sin(rotation)
         points = [
-            (x + math.cos(start_angle + sweep * index / segments) * radius,
-             y + math.sin(start_angle + sweep * index / segments) * radius)
+            (
+                x + radius_x * math.cos(angle) * cos_rotation
+                - radius_y * math.sin(angle) * sin_rotation,
+                y + radius_x * math.cos(angle) * sin_rotation
+                + radius_y * math.sin(angle) * cos_rotation,
+            )
             for index in range(segments + 1)
+            for angle in (start_angle + sweep * index / segments,)
         ]
-        if self._path:
-            self._path[-1].extend(points)
-        else:
-            self._path.append(points)
+        self._append_curve(points)
 
     def _line_pixels(
         self, x0: int, y0: int, x1: int, y1: int, color: Color,
@@ -250,8 +403,12 @@ class CanvasRasterizer:
         dx, dy = abs(x1 - x0), abs(y1 - y0)
         sx, sy = (1 if x0 < x1 else -1), (1 if y0 < y1 else -1)
         error = dx - dy
+        brush = max(1, min(64, round(self.line_width)))
+        brush_start = -(brush // 2)
         while True:
-            self._paint(x0, y0, color)
+            for offset_y in range(brush_start, brush_start + brush):
+                for offset_x in range(brush_start, brush_start + brush):
+                    self._paint(x0 + offset_x, y0 + offset_y, color)
             if x0 == x1 and y0 == y1:
                 break
             doubled = 2 * error
@@ -263,7 +420,7 @@ class CanvasRasterizer:
                 y0 += sy
 
     def _stroke_path(self) -> None:
-        color = parse_color(self.stroke_style)
+        color = self._drawing_color(self.stroke_style)
         for subpath in self._path:
             for start, end in zip(subpath, subpath[1:]):
                 self._line_pixels(*self._point(*start), *self._point(*end), color)
@@ -272,7 +429,7 @@ class CanvasRasterizer:
         self._stroke_path()
 
     def fill(self) -> None:
-        color = parse_color(self.fill_style)
+        color = self._drawing_color(self.fill_style)
         for subpath in self._path:
             if len(subpath) < 3:
                 continue
@@ -311,7 +468,8 @@ class CanvasRasterizer:
         if self.text_baseline in {"bottom", "ideographic", "alphabetic", "hanging"}:
             cell_y -= 1
         color = self._composite(
-            parse_color(self.stroke_style if stroke else self.fill_style), None
+            self._drawing_color(self.stroke_style if stroke else self.fill_style),
+            None,
         )
         for offset, character in enumerate(value):
             target_x = cell_x + offset

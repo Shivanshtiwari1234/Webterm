@@ -154,6 +154,106 @@ def test_partial_alpha_colors_composite_into_existing_pixels():
     assert canvas._pixels[0][0] == (64, 0, 128)
 
 
+def test_curve_ellipse_and_rect_path_helpers_rasterize():
+    canvas = CanvasRasterizer(32, 32)
+    canvas.stroke_style = "cyan"
+    canvas.begin_path()
+    canvas.rect(1, 1, 6, 6)
+    canvas.move_to(8, 16)
+    canvas.quadratic_curve_to(16, 0, 24, 16)
+    canvas.move_to(8, 25)
+    canvas.bezier_curve_to(12, 18, 20, 32, 24, 25)
+    canvas.move_to(16, 16)
+    canvas.ellipse(16, 16, 6, 3, 0.5, 0, 2 * 3.141592653589793)
+    canvas.stroke()
+
+    assert sum(color is not None for row in canvas._pixels for color in row) > 40
+    assert "\x1b[38;2;0;255;255m" in canvas.to_ansi()
+
+
+def test_context_alpha_compositing_and_save_restore():
+    canvas = CanvasRasterizer(1, 1)
+    canvas.fill_style = "red"
+    canvas.fill_rect(0, 0, 1, 1)
+    canvas.save()
+    canvas.set_state("fill_style", "green")
+    canvas.set_state("global_alpha", 0.5)
+    canvas.fill_rect(0, 0, 1, 1)
+    assert canvas._pixels[0][0] == (127, 64, 0)
+    canvas.restore()
+    assert canvas.fill_style == "red"
+    assert canvas.global_alpha == 1
+
+    canvas.set_state("global_composite_operation", "copy")
+    canvas.set_state("fill_style", "blue")
+    canvas.fill_rect(0, 0, 1, 1)
+    assert canvas._pixels[0][0] == (0, 0, 255)
+    canvas.set_state("fill_style", "transparent")
+    canvas.fill_rect(0, 0, 1, 1)
+    assert canvas._pixels[0][0] is None
+
+
+def test_global_alpha_line_width_and_invalid_state_assignments():
+    canvas = CanvasRasterizer(8, 8)
+    canvas.stroke_style = "white"
+    canvas.line_to(2, 3)
+    canvas.line_to(5, 3)
+    canvas.stroke()
+    thin_count = sum(color is not None for row in canvas._pixels for color in row)
+
+    canvas.begin_path()
+    canvas.line_width = 3
+    canvas.move_to(2, 3)
+    canvas.line_to(5, 3)
+    canvas.stroke()
+    thick_count = sum(color is not None for row in canvas._pixels for color in row)
+    assert thick_count > thin_count
+
+    canvas.fill_style = "red"
+    canvas.fill_rect(0, 0, 1, 1)
+    canvas.set_state("fill_style", "transparent")
+    canvas.fill_rect(0, 0, 1, 1)
+    assert canvas._pixels[0][0] == (255, 0, 0)
+    canvas.set_state("line_cap", [])
+    assert canvas.line_cap == "butt"
+
+
+def test_javascript_exposes_extended_canvas_methods_and_state():
+    runtime = JavaScriptRuntime()
+    try:
+        runtime.reset_document(
+            '<canvas id="paint" width="24" height="24"></canvas>'
+        )
+        result = runtime.execute("""
+            const canvas = document.querySelector("#paint");
+            const context = canvas.getContext("2d");
+            context.save();
+            context.lineWidth = 3;
+            context.globalAlpha = 0.5;
+            context.fillStyle = "red";
+            context.fillRect(0, 0, 4, 4);
+            context.restore();
+            context.beginPath();
+            context.rect(1, 1, 6, 6);
+            context.moveTo(8, 12);
+            context.quadraticCurveTo(12, 2, 16, 12);
+            context.moveTo(8, 18);
+            context.bezierCurveTo(10, 12, 14, 24, 16, 18);
+            context.moveTo(12, 12);
+            context.arc(12, 12, 3, 0, Math.PI * 2);
+            context.ellipse(12, 12, 4, 2, 0.5, 0, Math.PI * 2);
+            context.strokeStyle = "blue";
+            context.stroke();
+            String(context.lineWidth) + ":" + context.globalAlpha + ":" + context.fillStyle;
+        """)
+
+        assert result == "1:1:#000000"
+        assert 'data-webterm-canvas="' in (runtime.document_html or "")
+        assert "\x1b[38;2;0;0;255m" in (runtime.document_html or "")
+    finally:
+        runtime.close()
+
+
 def test_javascript_canvas_persists_into_serialized_dom():
     runtime = JavaScriptRuntime()
     try:

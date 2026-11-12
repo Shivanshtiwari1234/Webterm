@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import multiprocessing as mp
 import time
-from multiprocessing.connection import Connection
 
 
 def _javascript_worker(
@@ -110,8 +109,7 @@ def _javascript_worker(
                     return json.dumps(getattr(renderer, args["name"], None))
                 if operation == "canvasSet":
                     name = args["name"]
-                    if name in {"fill_style", "stroke_style", "font", "text_align", "text_baseline"}:
-                        setattr(renderer, name, str(args.get("value", "")))
+                    renderer.set_state(name, args.get("value"))
                     return json.dumps(True)
 
                 values = args.get("values", [])
@@ -120,23 +118,29 @@ def _javascript_worker(
                     "clearRect": (renderer.clear_rect, 4),
                     "strokeRect": (renderer.stroke_rect, 4),
                     "beginPath": (renderer.begin_path, 0),
+                    "rect": (renderer.rect, 4),
                     "moveTo": (renderer.move_to, 2),
                     "lineTo": (renderer.line_to, 2),
                     "closePath": (renderer.close_path, 0),
+                    "quadraticCurveTo": (renderer.quadratic_curve_to, 4),
+                    "bezierCurveTo": (renderer.bezier_curve_to, 6),
                     "stroke": (renderer.stroke, 0),
                     "fill": (renderer.fill, 0),
                     "arc": (renderer.arc, 6),
+                    "ellipse": (renderer.ellipse, 8),
                     "fillText": (renderer.draw_text, 3),
                     "strokeText": (renderer.draw_text, 3),
                     "measureText": (renderer.measure_text, 1),
+                    "save": (renderer.save, 0),
+                    "restore": (renderer.restore, 0),
                 }
                 method = methods.get(operation)
                 if method is None:
                     return json.dumps(None)
                 function, argument_count = method
                 call_values = values[:argument_count]
-                if operation == "arc":
-                    call_values[5] = bool(call_values[5]) if len(call_values) > 5 else False
+                if operation == "arc" and len(call_values) > 5:
+                    call_values[5] = bool(call_values[5])
                 if operation in {"fillText", "strokeText"}:
                     function(*call_values, stroke=operation == "strokeText")
                 else:
@@ -733,7 +737,13 @@ def _javascript_worker(
                         strokeStyle: "stroke_style",
                         font: "font",
                         textAlign: "text_align",
-                        textBaseline: "text_baseline"
+                        textBaseline: "text_baseline",
+                        lineWidth: "line_width",
+                        lineCap: "line_cap",
+                        lineJoin: "line_join",
+                        miterLimit: "miter_limit",
+                        globalAlpha: "global_alpha",
+                        globalCompositeOperation: "global_composite_operation"
                     };
                     for (const [property, name] of Object.entries(state)) {
                         Object.defineProperty(context, property, {
@@ -750,8 +760,10 @@ def _javascript_worker(
                     }
                     const methods = [
                         "fillRect", "clearRect", "strokeRect", "beginPath",
-                        "moveTo", "lineTo", "closePath", "stroke", "fill",
-                        "arc", "fillText", "strokeText", "measureText"
+                        "rect", "moveTo", "lineTo", "closePath",
+                        "quadraticCurveTo", "bezierCurveTo", "stroke", "fill",
+                        "arc", "ellipse", "fillText", "strokeText",
+                        "measureText", "save", "restore"
                     ];
                     for (const method of methods) {
                         context[method] = (...values) => {
